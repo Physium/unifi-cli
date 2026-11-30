@@ -1,0 +1,31 @@
+[
+  {
+    "name": "Allow VPN peers to the web server",
+    "why": "Peers on the site-to-site VPN may open the web server, and nothing else on the LAN. It's first in the file, so it's checked before the block below.",
+    "from": "External",
+    "to": "Internal",
+    "action": "ALLOW",
+    "src": ["10.8.0.0/24"],
+    "dst": ["192.168.1.20"],
+    "protocol": "tcp",
+    "ports": ["443"]
+  },
+  {
+    "name": "Block VPN peers to the LAN",
+    "why": "Peers on the site-to-site VPN may not start other connections into the LAN. Replies to connections the LAN started still pass.",
+    "from": "External",
+    "to": "Internal",
+    "action": "BLOCK",
+    "src": ["10.8.0.0/24"],
+    "states": ["NEW"]
+  },
+  {
+    "name": "Block VPN peers to the gateway",
+    "why": "Peers on the site-to-site VPN may not start connections to the gateway itself: its login page, API, SSH or DNS.",
+    "from": "External",
+    "to": "Gateway",
+    "action": "BLOCK",
+    "src": ["10.8.0.0/24"],
+    "states": ["NEW"]
+  }
+]
