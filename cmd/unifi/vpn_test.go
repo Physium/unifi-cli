@@ -8,21 +8,21 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
+
+	"github.com/physium/unifi-cli/internal/unifi"
 )
 
 // fakeNetworks keeps the console's network list and policy-based routes in
 // memory, and counts the requests that change something. Like the console,
 // removing a VPN client also removes the routes through it.
 type fakeNetworks struct {
-	mu     sync.Mutex
+	writeLog
 	nets   []map[string]any
 	routes []map[string]any
-	writes []string
 }
 
-func newFakeNetworks(t *testing.T) (*fakeNetworks, *client) {
+func newFakeNetworks(t *testing.T) (*fakeNetworks, *unifi.Client) {
 	f := &fakeNetworks{nets: []map[string]any{
 		{"_id": "lan", "name": "Default", "purpose": "corporate", "enabled": true},
 		{"_id": "wan", "name": "Internet 1", "purpose": "wan", "enabled": true},
@@ -31,11 +31,7 @@ func newFakeNetworks(t *testing.T) (*fakeNetworks, *client) {
 }
 
 func (f *fakeNetworks) serve(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r.Method != http.MethodGet {
-		f.writes = append(f.writes, r.Method+" "+r.URL.Path)
-	}
+	defer f.begin(r)()
 	var body map[string]any
 	json.NewDecoder(r.Body).Decode(&body)
 	classic := func(data any) {
@@ -79,14 +75,6 @@ func (f *fakeNetworks) serve(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
-}
-
-func (f *fakeNetworks) takeWrites() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	w := f.writes
-	f.writes = nil
-	return w
 }
 
 func wgConfig(key, address string) string {
@@ -199,22 +187,9 @@ func TestVPNAddRefusesANetworkOfAnotherKind(t *testing.T) {
 	}
 }
 
-func TestParseWGFile(t *testing.T) {
-	if _, err := parseWGFile(wgConfig("key", "10.8.0.2/32")); err != nil {
-		t.Fatal(err)
-	}
-	noDNS := strings.Replace(wgConfig("key", "10.8.0.2/32"), "DNS = 192.168.0.1\n", "", 1)
-	if _, err := parseWGFile(noDNS); err == nil || !strings.Contains(err.Error(), "DNS") {
-		t.Errorf("without DNS: err = %v", err)
-	}
-	if _, err := parseWGFile("[Interface]\nAddress = 10.0.0.2/32\n"); err == nil {
-		t.Error("a file without keys passed")
-	}
-}
-
 func TestFileChangesKeepsTheKeyOut(t *testing.T) {
-	n := network{Enabled: true, File: wgConfig("old-secret", "10.8.0.2/32"), Filename: "a.conf"}
-	conf, _ := parseWGFile(wgConfig("new-secret", "10.8.0.3/32"))
+	n := unifi.Network{Enabled: true, File: wgConfig("old-secret", "10.8.0.2/32"), Filename: "a.conf"}
+	conf, _ := unifi.ParseWireGuardFile(wgConfig("new-secret", "10.8.0.3/32"))
 	got := fileChanges(n, conf, "b.conf")
 	if strings.Contains(got, "secret") {
 		t.Fatalf("the plan shows a key: %s", got)

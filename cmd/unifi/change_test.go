@@ -8,33 +8,29 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
+
+	"github.com/physium/unifi-cli/internal/unifi"
 )
 
 // fakeConsole keeps DNS records, policies and their order in memory, and
 // counts the requests that change something.
 type fakeConsole struct {
-	mu       sync.Mutex
-	records  []dnsRecord
+	writeLog
+	records  []unifi.DNSRecord
 	policies []map[string]any
-	order    map[string]policyOrder // by "from>to"
-	writes   []string
+	order    map[string]unifi.PolicyOrder // by "from>to"
 }
 
 func (f *fakeConsole) serve(w http.ResponseWriter, r *http.Request) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if r.Method != http.MethodGet {
-		f.writes = append(f.writes, r.Method+" "+r.URL.Path)
-	}
+	defer f.begin(r)()
 	path := strings.TrimPrefix(r.URL.Path, "/proxy/network/integration/v1/sites/site-1")
 	reply := func(v any) { json.NewEncoder(w).Encode(v) }
 	switch {
 	case path == "/dns/policies" && r.Method == http.MethodGet:
 		reply(map[string]any{"data": f.records})
 	case path == "/dns/policies" && r.Method == http.MethodPost:
-		var rec dnsRecord
+		var rec unifi.DNSRecord
 		json.NewDecoder(r.Body).Decode(&rec)
 		rec.ID = fmt.Sprint("dns-", len(f.records)+1)
 		f.records = append(f.records, rec)
@@ -75,14 +71,14 @@ func (f *fakeConsole) serve(w http.ResponseWriter, r *http.Request) {
 			f.policies = slices.Delete(f.policies, i, i+1)
 			for k, o := range f.order {
 				drop := func(s string) bool { return s == id }
-				f.order[k] = policyOrder{Before: slices.DeleteFunc(o.Before, drop), After: slices.DeleteFunc(o.After, drop)}
+				f.order[k] = unifi.PolicyOrder{Before: slices.DeleteFunc(o.Before, drop), After: slices.DeleteFunc(o.After, drop)}
 			}
 		}
 	case path == "/firewall/policies/ordering":
 		key := r.URL.Query().Get("sourceFirewallZoneId") + ">" + r.URL.Query().Get("destinationFirewallZoneId")
 		if r.Method == http.MethodPut {
 			var body struct {
-				Order policyOrder `json:"orderedFirewallPolicyIds"`
+				Order unifi.PolicyOrder `json:"orderedFirewallPolicyIds"`
 			}
 			json.NewDecoder(r.Body).Decode(&body)
 			f.order[key] = body.Order
@@ -93,16 +89,8 @@ func (f *fakeConsole) serve(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (f *fakeConsole) takeWrites() []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	w := f.writes
-	f.writes = nil
-	return w
-}
-
 func TestDNSAddOnlyWritesWithApplyAndOnce(t *testing.T) {
-	f := &fakeConsole{order: map[string]policyOrder{}}
+	f := &fakeConsole{order: map[string]unifi.PolicyOrder{}}
 	c := testClient(t, f.serve)
 
 	if err := dnsAddCmd(c, []string{"NAS.home.arpa", "192.168.1.10"}); err != nil {
@@ -131,7 +119,7 @@ func TestDNSAddOnlyWritesWithApplyAndOnce(t *testing.T) {
 	}
 }
 
-func writePolicyFile(t *testing.T, policies []filePolicy) string {
+func writePolicyFile(t *testing.T, policies []unifi.FilePolicy) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "policies.json")
 	b, _ := json.Marshal(policies)
@@ -141,7 +129,7 @@ func writePolicyFile(t *testing.T, policies []filePolicy) string {
 	return path
 }
 
-var vpnPeers = []filePolicy{
+var vpnPeers = []unifi.FilePolicy{
 	{Name: "Block VPN peers to the LAN", From: "External", To: "Internal", Action: "BLOCK", Src: []string{"10.8.0.0/24"}, States: []string{"NEW"}},
 	{Name: "Block VPN peers to the gateway", From: "External", To: "Gateway", Action: "BLOCK", Src: []string{"10.8.0.0/24"}, States: []string{"NEW"}},
 }
@@ -153,7 +141,7 @@ func TestPolicySyncCreatesThenSettles(t *testing.T) {
 			{"id": "mine", "name": "My allow", "metadata": map[string]any{"origin": "USER_DEFINED"}},
 			{"id": "sys", "name": "Block All Traffic", "metadata": map[string]any{"origin": "SYSTEM_DEFINED"}},
 		},
-		order: map[string]policyOrder{"ext>int": {Before: []string{"mine"}}},
+		order: map[string]unifi.PolicyOrder{"ext>int": {Before: []string{"mine"}}},
 	}
 	c := testClient(t, f.serve)
 	file := writePolicyFile(t, vpnPeers)
@@ -180,7 +168,7 @@ func TestPolicySyncCreatesThenSettles(t *testing.T) {
 	if v := src["items"].([]any)[0].(map[string]any)["value"]; v != "10.8.0.0/24" {
 		t.Errorf("source = %v, want 10.8.0.0/24", v)
 	}
-	if d := f.policies[2]["description"].(string); !strings.Contains(d, syncMarker) {
+	if d := f.policies[2]["description"].(string); !strings.Contains(d, unifi.SyncMarker) {
 		t.Errorf("description %q is missing the marker", d)
 	}
 
@@ -196,7 +184,7 @@ func TestPolicySyncCreatesThenSettles(t *testing.T) {
 func TestPolicySyncUpdatesAndRemovesOnlyItsOwn(t *testing.T) {
 	f := &fakeConsole{
 		policies: []map[string]any{{"id": "mine", "name": "My allow", "metadata": map[string]any{"origin": "USER_DEFINED"}}},
-		order:    map[string]policyOrder{},
+		order:    map[string]unifi.PolicyOrder{},
 	}
 	c := testClient(t, f.serve)
 	if err := policySyncCmd(c, []string{"-f", writePolicyFile(t, vpnPeers), "-apply"}); err != nil {
@@ -205,7 +193,7 @@ func TestPolicySyncUpdatesAndRemovesOnlyItsOwn(t *testing.T) {
 	f.takeWrites()
 
 	// Change the first policy and drop the second from the file.
-	changed := []filePolicy{vpnPeers[0]}
+	changed := []unifi.FilePolicy{vpnPeers[0]}
 	changed[0].States = []string{"NEW", "INVALID"}
 	if err := policySyncCmd(c, []string{"-f", writePolicyFile(t, changed), "-apply"}); err != nil {
 		t.Fatal(err)
@@ -216,55 +204,5 @@ func TestPolicySyncUpdatesAndRemovesOnlyItsOwn(t *testing.T) {
 	}
 	if !slices.ContainsFunc(f.policies, func(p map[string]any) bool { return p["id"] == "mine" }) {
 		t.Error("the policy made in the app was removed")
-	}
-}
-
-func TestPolicyBodyChecksTheFile(t *testing.T) {
-	zones := map[string]string{"External": "ext", "Internal": "int"}
-	for _, p := range []filePolicy{
-		{Name: "a", From: "External", To: "Nowhere", Action: "BLOCK"},
-		{Name: "b", From: "External", To: "Internal", Action: "DROP"},
-		{Name: "c", From: "External", To: "Internal", Action: "BLOCK", Src: []string{"10.8.0.0/33"}},
-		{Name: "d", From: "External", To: "Internal", Action: "ALLOW", Ports: []string{"445"}},
-		{Name: "e", From: "External", To: "Internal", Action: "ALLOW", Protocol: "tcp", Ports: []string{"70000"}},
-	} {
-		if _, err := p.body(zones); err == nil {
-			t.Errorf("policy %s should be refused", p.Name)
-		}
-	}
-	ok := filePolicy{Name: "nas", From: "External", To: "Internal", Action: "ALLOW",
-		Src: []string{"192.168.1.10"}, Dst: []string{"192.168.0.50"}, Protocol: "tcp", Ports: []string{"445", "8000-8100"}}
-	body, err := ok.body(zones)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tf := body["destination"].(map[string]any)["trafficFilter"].(map[string]any)
-	if tf["type"] != "IP_ADDRESS" || tf["portFilter"] == nil {
-		t.Errorf("destination filter = %v, want addresses and ports", tf)
-	}
-}
-
-func TestDifferences(t *testing.T) {
-	want := normalize(map[string]any{"name": "x", "enabled": true, "connectionStateFilter": []string{"NEW", "INVALID"},
-		"source": map[string]any{"zoneId": "ext"}})
-	have := normalize(map[string]any{"id": "1", "index": 10000, "name": "x", "enabled": true, "connectionStateFilter": []string{"INVALID", "NEW"},
-		"source": map[string]any{"zoneId": "ext", "trafficFilter": nil}, "ipsecFilter": nil, "loggingEnabled": false})
-	if d := differences(want, have); len(d) != 0 {
-		t.Errorf("same policy reported as %v", d)
-	}
-	have["schedule"] = map[string]any{"mode": "EVERY_DAY"}
-	have["source"].(map[string]any)["trafficFilter"] = map[string]any{"type": "MAC_ADDRESS"}
-	if d := differences(want, have); !slices.Equal(d, []string{"schedule", "source"}) {
-		t.Errorf("differences = %v, want [schedule source]", d)
-	}
-}
-
-func TestPutFirst(t *testing.T) {
-	o, changed := putFirst(policyOrder{Before: []string{"a", "g"}, After: []string{"h", "b"}}, []string{"g", "h"})
-	if !changed || !slices.Equal(o.Before, []string{"g", "h", "a"}) || !slices.Equal(o.After, []string{"b"}) {
-		t.Errorf("got %+v, %t", o, changed)
-	}
-	if _, changed = putFirst(policyOrder{Before: []string{"g", "h", "a"}}, []string{"g", "h"}); changed {
-		t.Error("already first should be unchanged")
 	}
 }

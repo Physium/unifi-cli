@@ -8,12 +8,20 @@ Tested with Network app 11.0.
 
 ## Setup
 
-Build it (Go 1.27, pinned in `mise.toml`; with mise, prefix the commands with `mise exec --`):
+Install it with Go 1.27 or later:
 
 ```bash
-go build -o unifi .
+go install github.com/physium/unifi-cli/cmd/unifi@latest
+```
+
+Or build it from a clone (the Go version is pinned in `mise.toml`; with mise, prefix the commands with `mise exec --`):
+
+```bash
+go build -o unifi ./cmd/unifi
 ./unifi help
 ```
+
+The code is laid out as in Go's [Organizing a Go module](https://go.dev/doc/modules/layout): the command in `cmd/unifi`, and the UniFi client it's built on in `internal/unifi`.
 
 Create an API key in the Network app: Settings → Control Plane → Integrations. Copy `.env.example` to `.env` and fill it in:
 
